@@ -1,6 +1,12 @@
 # Plan: console-grouped main menu + error logging
 
-Status: **for review — not yet implemented**
+Status: **IMPLEMENTED.** Part 1 (console main menu): `Library.systems()` +
+`Menu.mainMenu`/`systemGames` + a "Browse folders…" fallback row, wired into
+`bin/cli.js` (`pickGame()` replaces the no-ROM start loop and pause-menu Switch
+Game; library rescans after the setup wizard changes `romsDir`). Part 2 (error
+logging): level thresholds + `--debug`/`--log-level`/`--log-file`/`RETROEMU_LOG`,
+1 MB rotation, startup-context line, worker-error capture with stack, and an
+on-screen `showToast` for in-game errors. Original design notes kept below.
 
 ## Context
 

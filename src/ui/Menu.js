@@ -172,6 +172,121 @@ export class Menu {
     });
   }
 
+  // ── Console-grouped main menu ──────────────────────────────────────
+
+  // Top-level menu: lists consoles (from Library.systems(), with game counts),
+  // plus a Settings row and a folder-browse fallback. Resolves with a system
+  // entry object (pass to systemGames), Menu.CONFIG, Menu.BROWSE, or null (quit).
+  async mainMenu(library) {
+    const systems = library.systems();
+    const rows = systems.map((s) => ({ kind: 'system', entry: s }));
+    if (systems.length) rows.push({ kind: 'sep' });
+    rows.push({ kind: 'action', value: Menu.CONFIG, label: '⚙  Settings' });
+    rows.push({ kind: 'action', value: Menu.BROWSE, label: '⌕  Browse folders…' });
+
+    const isSel = (i) => rows[i] && rows[i].kind !== 'sep';
+    let cursor = Math.max(0, rows.findIndex((_, i) => isSel(i)));
+    let scroll = 0;
+    const move = (dir) => {
+      let i = cursor;
+      for (let n = 0; n < rows.length; n++) {
+        i = (i + dir + rows.length) % rows.length;
+        if (isSel(i)) { cursor = i; return; }
+      }
+    };
+
+    const draw = () => {
+      const r = this._region();
+      this._clearRegion(r);
+      const empty = systems.length === 0;
+      let out = `\x1b[${r.top};1H\x1b[1;36m retroemu\x1b[0m`;
+      let firstRow = r.top + 2;
+      if (empty) {
+        out += `\x1b[${r.top + 1};1H\x1b[90m No ROMs found in ${String(library.romsDir).slice(0, r.cols - 20)}\x1b[0m`;
+        out += `\x1b[${r.top + 2};1H\x1b[90m Open Settings → Setup to choose your ROMs folder.\x1b[0m`;
+        firstRow = r.top + 4;
+      }
+      const visible = Math.max(1, r.rows - (firstRow - r.top) - 1);
+      if (cursor >= scroll + visible) scroll = cursor - visible + 1;
+      if (cursor < scroll) scroll = cursor;
+      for (let i = 0; i < visible; i++) {
+        const row = rows[scroll + i];
+        if (!row) break;
+        const y = firstRow + i;
+        if (row.kind === 'sep') {
+          out += `\x1b[${y};1H\x1b[90m ${'─'.repeat(Math.min(20, Math.max(0, r.cols - 2)))}\x1b[0m`;
+        } else if (row.kind === 'system') {
+          const sel = scroll + i === cursor;
+          const badge = `(${row.entry.count})`;
+          const w = Math.min(r.cols - 2, 40);
+          const line = (` ${row.entry.systemName}`).padEnd(Math.max(0, w - badge.length - 1)) + badge + ' ';
+          out += `\x1b[${y};1H${sel ? '\x1b[7m' : ''}${line.slice(0, r.cols - 1)}\x1b[0m`;
+        } else {
+          const sel = scroll + i === cursor;
+          out += `\x1b[${y};1H${sel ? '\x1b[7m' : ''} ${row.label.slice(0, r.cols - 2)}\x1b[0m`;
+        }
+      }
+      out += `\x1b[${r.top + r.rows - 1};1H\x1b[90m Enter open · ESC quit\x1b[0m`;
+      process.stdout.write(out);
+    };
+
+    return this._screen(draw, (key) => {
+      if (key === 'up') move(-1);
+      else if (key === 'down') move(1);
+      else if (key === 'return') {
+        const row = rows[cursor];
+        if (!row || row.kind === 'sep') return undefined;
+        return row.kind === 'system' ? row.entry : row.value;
+      } else if (key === 'esc') return null;
+      return undefined;
+    });
+  }
+
+  // Games for one console (from a mainMenu system entry). Title-sorted, with
+  // type-to-filter. Resolves a ROM path (Enter), or null (Backspace/ESC = back).
+  async systemGames(entry) {
+    const games = entry.games; // already title-sorted
+    let cursor = 0, scroll = 0, filter = '';
+    const filtered = () => (filter ? games.filter((g) => g.title.toLowerCase().includes(filter)) : games);
+
+    const draw = () => {
+      const r = this._region();
+      const list = filtered();
+      const visible = r.rows - 3;
+      if (cursor >= list.length) cursor = Math.max(0, list.length - 1);
+      if (cursor < scroll) scroll = cursor;
+      if (cursor >= scroll + visible) scroll = cursor - visible + 1;
+      this._clearRegion(r);
+      let out = `\x1b[${r.top};1H\x1b[1;36m ${entry.systemName}\x1b[22m\x1b[90m  (${entry.count})\x1b[0m`;
+      out += `\x1b[${r.top + 1};1H\x1b[90m ${filter ? `filter: ${filter}` : 'type to filter'}\x1b[0m`;
+      for (let i = 0; i < visible; i++) {
+        const g = list[scroll + i];
+        if (!g) break;
+        const sel = scroll + i === cursor;
+        const label = ` ${g.title}`.slice(0, r.cols - 2);
+        out += `\x1b[${r.top + 2 + i};1H${sel ? '\x1b[7m' : ''}${label}\x1b[0m`;
+      }
+      const base = list.length ? 'Enter play · Backspace back' : 'no matches · Backspace back';
+      out += `\x1b[${r.top + r.rows - 1};1H\x1b[90m ${base} · ESC back\x1b[0m`;
+      process.stdout.write(out);
+    };
+
+    return this._screen(draw, (key) => {
+      const list = filtered();
+      if (key === 'up') cursor = Math.max(0, cursor - 1);
+      else if (key === 'down') cursor = Math.min(list.length - 1, cursor + 1);
+      else if (key === 'return' && list[cursor]) return list[cursor].romPath;
+      else if (key === 'backspace') {
+        if (filter) { filter = filter.slice(0, -1); cursor = 0; scroll = 0; }
+        else return null; // back to consoles
+      } else if (key === 'esc') return null;
+      else if (typeof key === 'string' && key.length === 1 && key >= ' ') {
+        filter += key.toLowerCase(); cursor = 0; scroll = 0;
+      }
+      return undefined;
+    });
+  }
+
   // ── In-game pause menu ─────────────────────────────────────────────
 
   // Resolves with: 'resume' | 'save' | 'load' | 'reset' | 'switch' | 'quit'
@@ -502,3 +617,5 @@ export class Menu {
 
 // Sentinel returned by browse() when the user opens the config menu (Tab)
 Menu.CONFIG = Symbol('menu-config');
+// Sentinel returned by mainMenu() when the user picks the folder-browse row
+Menu.BROWSE = Symbol('menu-browse');

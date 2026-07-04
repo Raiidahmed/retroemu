@@ -524,5 +524,5 @@ parentPort.on('message', (msg) => {
 });
 
 initChafa().catch(err => {
-  parentPort.postMessage({ type: 'error', message: err.message });
+  parentPort.postMessage({ type: 'error', message: err.message, stack: err.stack });
 });

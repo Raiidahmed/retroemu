@@ -88,4 +88,23 @@ export class Library {
   at(channelNumber) {
     return this.channels[channelNumber - 1] || null;
   }
+
+  // Group the channel list by detected system for the console main menu:
+  // [{ system, systemName, count, games: [{channel, title, romPath}] }].
+  // Games within a group stay title-sorted (channels are already sorted by
+  // systemName then title); groups are ordered by game count desc, then name.
+  systems() {
+    const groups = new Map();
+    for (const c of this.channels) {
+      let g = groups.get(c.system);
+      if (!g) {
+        g = { system: c.system, systemName: c.systemName, games: [] };
+        groups.set(c.system, g);
+      }
+      g.games.push({ channel: c.channel, title: c.title, romPath: c.romPath });
+    }
+    const out = [...groups.values()].map((g) => ({ ...g, count: g.games.length }));
+    out.sort((a, b) => b.count - a.count || a.systemName.localeCompare(b.systemName));
+    return out;
+  }
 }

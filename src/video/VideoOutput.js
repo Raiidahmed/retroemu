@@ -64,6 +64,8 @@ export class VideoOutput {
     this.prevGameTop = 0;
     this._onResize = null;
     this.lastPayloadBytes = 0;
+    this.logger = options.logger || null; // errors go here instead of stdout/stderr
+    this._toast = null; // transient on-screen message { text, until }
 
     // Video output mode: 'terminal' | 'sdl' | 'both'
     this.mode = options.video || 'terminal';
@@ -95,7 +97,7 @@ export class VideoOutput {
         this.sdlRenderer = new SDLRenderer({ title: 'retroemu', scale: this.sdlScale });
         this.sdlRenderer.init(256, 224); // adapts to real size on first frame
       } catch (err) {
-        console.error(`SDL window unavailable (${err.message}); using terminal output.`);
+        this._logError(`SDL window unavailable (${err.message}); using terminal output.`);
         this.sdlRenderer = null;
         this.mode = 'terminal';
       }
@@ -153,7 +155,7 @@ export class VideoOutput {
           if (!this.workerReady) {
             reject(new Error(msg.message));
           } else {
-            console.error('Video worker error:', msg.message);
+            this._logError(`Video worker error: ${msg.stack || msg.message}`);
           }
         }
       });
@@ -162,7 +164,7 @@ export class VideoOutput {
         if (!this.workerReady) {
           reject(err);
         } else {
-          console.error('Video worker error:', err.message);
+          this._logError(`Video worker error: ${err.stack || err.message}`);
         }
       });
     });
@@ -213,7 +215,14 @@ export class VideoOutput {
     if (this.channelOverlay && !this._realPixels()) {
       detail = `${this.channelOverlay.text} · ${detail}`;
     }
-    const statusLine = `\x1b[${totalRows};1H\x1b[0m\x1b[36m ${this.nativeWidth}x${this.nativeHeight} -> ${cols}x${rows} | ${fps}fps | ${detail}\x1b[K\x1b[0m`;
+    // A transient toast (e.g. an error) takes over the status line while active.
+    let statusLine;
+    if (this._toast && Date.now() < this._toast.until) {
+      statusLine = `\x1b[${totalRows};1H\x1b[0m\x1b[1;33m ⚠ ${this._toast.text}\x1b[K\x1b[0m`;
+    } else {
+      if (this._toast) this._toast = null;
+      statusLine = `\x1b[${totalRows};1H\x1b[0m\x1b[36m ${this.nativeWidth}x${this.nativeHeight} -> ${cols}x${rows} | ${fps}fps | ${detail}\x1b[K\x1b[0m`;
+    }
 
     // Synchronized update (?2026) makes the erase+redraw atomic. Kitty images
     // must be deleted each frame or the terminal accumulates them.
@@ -386,6 +395,20 @@ export class VideoOutput {
 
   setCrt(on) {
     this.crt = !!on;
+  }
+
+  // Log an error to the file logger if wired, else fall back to stderr (which,
+  // while rendering, is itself captured to the log — so the frame is safe).
+  _logError(msg) {
+    if (this.logger) this.logger.error(msg);
+    else console.error(msg);
+  }
+
+  // Show a brief on-screen message (e.g. an error) in the status line. Rendered
+  // on the next frames until it expires; non-blocking, safe over the game.
+  showToast(text, ms = 3000) {
+    if (!text) return;
+    this._toast = { text: String(text).slice(0, 80), until: Date.now() + ms };
   }
 
   setMaxSize(cols, rows) {

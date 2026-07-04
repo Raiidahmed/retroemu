@@ -6,6 +6,7 @@ import '../src/util/macBackground.js';
 
 import { resolve, dirname, basename, extname } from 'path';
 import { existsSync } from 'fs';
+import { createRequire } from 'module';
 import { LibretroHost } from '../src/core/LibretroHost.js';
 import { VideoOutput } from '../src/video/VideoOutput.js';
 import { AudioBridge } from '../src/audio/AudioBridge.js';
@@ -19,6 +20,7 @@ import { Settings } from '../src/config/Settings.js';
 import { Library } from '../src/core/Library.js';
 import { Logger } from '../src/util/Logger.js';
 
+const pkgVersion = createRequire(import.meta.url)('../package.json').version;
 const settings = new Settings();
 const logger = new Logger();
 let cli_graphics = null; // terminal graphics-protocol support (from probe)
@@ -44,6 +46,8 @@ let disableGamepad = false;
 let debugInput = false;
 let videoMode = null;  // null = use settings default (auto); auto|terminal|sdl|both
 let sdlScale = 2;
+let logLevel = null;   // null = env/default; error|warn|info|debug
+let logFile = null;    // override for the log path
 
 for (let i = 0; i < args.length; i++) {
   if (args[i] === '--save-dir' && args[i + 1]) {
@@ -80,6 +84,12 @@ for (let i = 0; i < args.length; i++) {
     disableGamepad = true;
   } else if (args[i] === '--debug-input') {
     debugInput = true;
+  } else if (args[i] === '--debug') {
+    logLevel = 'debug';
+  } else if (args[i] === '--log-level' && args[i + 1]) {
+    logLevel = args[++i];
+  } else if (args[i] === '--log-file' && args[i + 1]) {
+    logFile = resolve(args[++i]);
   } else if (args[i] === '--pixel-mode' && args[i + 1]) {
     const mode = args[++i];
     if (['auto', 'kitty', 'sixel', 'iterm', 'symbols'].includes(mode)) {
@@ -109,6 +119,11 @@ for (let i = 0; i < args.length; i++) {
     romPath = resolve(args[i]);
   }
 }
+
+// Configure the file logger: --log-file overrides the path; level is
+// --log-level / --debug, else the RETROEMU_LOG env var, else info.
+if (logFile) logger.setFile(logFile);
+logger.setLevel(logLevel || process.env.RETROEMU_LOG || 'info');
 
 // A ROM-less start opens the terminal browser menu, which only needs a TTY —
 // independent of the video mode used for the game itself.
@@ -190,15 +205,25 @@ const videoOutput = new VideoOutput({
   maxRows: maxSize?.rows || 0,
   inline,
   crt,
+  logger,
 });
 await videoOutput.init();
 // init() may downgrade sdl→terminal if no display is available
 videoMode = videoOutput.mode;
 useTerminal = videoMode === 'terminal' || videoMode === 'both';
+// Record run context once (both terminal and SDL modes benefit from this in the
+// log for diagnosing crashes / worker failures).
+logger.info('start', {
+  version: pkgVersion,
+  node: process.version,
+  platform: `${process.platform} ${process.arch}`,
+  term: process.env.TERM_PROGRAM || process.env.TERM || '?',
+  video: videoMode,
+  pixel: videoOutput.resolvedPixelMode || pixelMode,
+});
 // When rendering into the terminal, redirect all diagnostics (SRAM messages,
 // core/library chatter) to the log file so they can't corrupt the frame.
 if (useTerminal) {
-  logger.info(`--- retroemu start · video=${videoMode} pixel=${pixelMode} term=${process.env.TERM_PROGRAM || process.env.TERM || '?'} ---`);
   logger.capture();
 }
 if (frameSkip !== null) videoOutput.setFrameSkip(frameSkip);
@@ -226,9 +251,17 @@ videoOutput.setShowControls(settings.get('showControls', true));
 let host = null;
 let channelSwitching = false;
 
-// Channel library: every ROM under the roms root, numbered, for next/prev jumps
-const romsRoot = [settings.get('romsDir'), resolve('roms')].find((d) => d && existsSync(d)) || process.cwd();
-const library = new Library(romsRoot);
+// Channel library: every ROM under the roms root, numbered, for next/prev jumps.
+// Rescanned after the setup wizard changes the ROMs folder (romsDir).
+let romsRoot = [settings.get('romsDir'), resolve('roms')].find((d) => d && existsSync(d)) || process.cwd();
+let library = new Library(romsRoot);
+function refreshLibrary() {
+  const root = [settings.get('romsDir'), resolve('roms')].find((d) => d && existsSync(d)) || process.cwd();
+  if (root !== romsRoot || library.length === 0) {
+    romsRoot = root;
+    library = new Library(root);
+  }
+}
 
 // Pretty-print a physical key token for the on-screen legend
 const KEY_GLYPH = { up: '↑', down: '↓', left: '←', right: '→', return: 'Enter', shift: 'Shift', space: 'Space' };
@@ -400,6 +433,7 @@ process.on('emu:channel', async (delta) => {
     videoOutput.stopStatic();
     videoOutput.resumeOutput();
     logger.error(`Channel switch failed: ${err.message}`);
+    videoOutput.showToast(`Channel switch failed: ${err.message}`);
   } finally {
     channelSwitching = false;
   }
@@ -436,6 +470,7 @@ process.on('emu:menu', async () => {
       videoOutput.setShowControls(settings.get('showControls', true));
       videoOutput.setCrt(settings.get('video.crt', false));
       applyMaxSize();
+      refreshLibrary(); // ROMs folder may have changed
       const sys = detectSystem(romPath);
       inputManager.applyBindings(sys?.system || 'default');
       refreshLegend(sys?.system || 'default');
@@ -445,11 +480,7 @@ process.on('emu:menu', async () => {
       return;
     }
     if (choice === 'switch') {
-      let next = await menu.browse(romsRoot);
-      while (next === Menu.CONFIG) { // Tab in the browser opens settings
-        await openConfigMenu();
-        next = await menu.browse(romsRoot);
-      }
+      const next = await pickGame(); // console main menu (ESC there just cancels)
       if (next) {
         await host.shutdown(); // saves SRAM, frees the core
         host = null;
@@ -463,6 +494,7 @@ process.on('emu:menu', async () => {
     logger.error(`Menu error: ${err.message}`);
     videoOutput.requestClear();
     videoOutput.resumeOutput();
+    videoOutput.showToast(`Menu error: ${err.message}`);
     host?.resume();
   } finally {
     menuOpen = false;
@@ -497,22 +529,40 @@ async function openConfigMenu() {
       videoOutput.setShowControls(settings.get('showControls', true));
       videoOutput.setCrt(settings.get('video.crt', false));
       applyMaxSize();
+      refreshLibrary(); // ROMs folder may have changed
     } else {
       return; // back / ESC
     }
   }
 }
 
-// Start: launch the given ROM, or browse for one (Tab in the browser opens
-// the config menu, then returns to browsing).
-try {
-  while (!romPath) {
-    const picked = await menu.browse(romsRoot);
-    if (picked === Menu.CONFIG) { await openConfigMenu(); continue; }
-    if (!picked) { await shutdown(); break; }
-    romPath = picked;
+// The console-grouped main menu flow: pick a console → pick a game, with a
+// Settings entry and a folder-browse fallback. Resolves a ROM path, or null
+// when the user quits (ESC at the top level).
+async function pickGame() {
+  while (true) {
+    const choice = await menu.mainMenu(library);
+    if (choice === null) return null;               // quit
+    if (choice === Menu.CONFIG) { await openConfigMenu(); continue; }
+    if (choice === Menu.BROWSE) {
+      let picked = await menu.browse(romsRoot);
+      while (picked === Menu.CONFIG) { await openConfigMenu(); picked = await menu.browse(romsRoot); }
+      if (picked) return picked;
+      continue;                                     // backed out of browser → main menu
+    }
+    const rom = await menu.systemGames(choice);     // choice is a system entry
+    if (rom) return rom;                            // else backed out → main menu
   }
-  await launchGame(romPath);
+}
+
+// Start: launch the given ROM, or open the console main menu to pick one.
+try {
+  if (!romPath) {
+    const picked = await pickGame();
+    if (!picked) { await shutdown(); }
+    else romPath = picked;
+  }
+  if (romPath) await launchGame(romPath);
 } catch (err) {
   logger.error('startup failed', err && err.stack ? err.stack : String(err));
   logger.release(); // restore console so the message is visible
@@ -566,7 +616,12 @@ function printUsage() {
   console.log(``);
   console.log(`Other:`);
   console.log(`  --no-gamepad         Disable gamepad input (keyboard only)`);
+  console.log(`  --debug              Verbose logging (same as --log-level debug)`);
+  console.log(`  --log-level <lvl>    error, warn, info, debug (default: info)`);
+  console.log(`  --log-file <path>    Write the log here (default below)`);
   console.log(`  -h, --help           Show this help`);
+  console.log(``);
+  console.log(`Logs: ${logger.path}`);
   console.log(``);
   console.log(`ROM files can be provided directly or inside a .zip archive.`);
   console.log(``);

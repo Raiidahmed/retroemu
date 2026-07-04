@@ -42,8 +42,9 @@ read it first, then the code.
 - `src/core/SystemDetector.js` — extension→system/core map + names.
 - `src/core/Library.js` — scans `romsDir` recursively → ordered **channel** list
   (every ROM across systems, numbered) with `step()`/`at()`/`indexOf()` for the
-  channel switcher. The `systems()` grouping for the planned console main menu is
-  NOT yet implemented (see `PLAN-mainmenu-and-logging.md`).
+  channel switcher, plus `systems()` → per-console groups
+  (`[{system,systemName,count,games:[{channel,title,romPath}]}]`, count desc) that
+  back the console main menu.
 - `src/config/Settings.js` — JSON at `~/.config/retroemu/settings.json` (XDG
   aware, atomic write, defaults-merge). Schema keys: `firstRunComplete`,
   `romsDir`, `video.{mode,pixelMode,inline,sharp,maxSize,crt}`,
@@ -77,9 +78,13 @@ read it first, then the code.
 - `src/video/termCaps.js` — `probeTerminal()` (cell size via XTWINOPS + sixel via
   DA1 + env graphics heuristics), run once before InputManager grabs stdin.
 - `src/video/SDLRenderer.js` — native window (nearest scale, letterboxed).
-- `src/ui/Menu.js` — ROM browser (Tab opens `configMenu`), pause menu, per-system
-  controls remap, display-size picker, CRT toggle, onboarding wizard. All screens
-  built on `_screen(draw,onKey)` driven by `ui:key`. `Menu.CONFIG` sentinel.
+- `src/ui/Menu.js` — **console main menu** (`mainMenu(library)`: consoles from
+  `Library.systems()` + Settings + Browse rows; returns a system entry,
+  `Menu.CONFIG`, `Menu.BROWSE`, or null) → `systemGames(entry)` (title list,
+  type-to-filter), plus the ROM browser (Tab opens `configMenu`), pause menu,
+  per-system controls remap, display-size picker, CRT toggle, onboarding wizard.
+  All screens built on `_screen(draw,onKey)` driven by `ui:key`. `Menu.CONFIG`/
+  `Menu.BROWSE` sentinels.
 - `src/ui/Overlay.js` + `assets/font-vcr.json` — VCR_OSD_MONO alpha-bitmap atlas
   (generated offline by `scripts/gen-font-atlas.py`, needs Pillow) blitted for the
   channel-number overlay in real-pixel modes; plain text in char-art mode.
@@ -87,10 +92,16 @@ read it first, then the code.
   `SDL_MAC_BACKGROUND_APP=1` before @kmamal/sdl loads so the process doesn't
   become a focus-stealing macOS Dock app (SDL is loaded for audio+gamepad even in
   terminal mode). Override with `SDL_MAC_BACKGROUND_APP=0`.
-- `src/util/Logger.js` — file logger at `~/.config/retroemu/logs/retroemu.log`.
-  `capture()` redirects `console.*` AND raw `process.stderr` writes to the file
-  while rendering, so diagnostics (SaveManager "SRAM loaded…", core chatter) never
-  corrupt the frame. Released on exit; fatal handlers log + print the log path.
+- `src/util/Logger.js` — file logger at `~/.config/retroemu/logs/retroemu.log`
+  (XDG_STATE_HOME aware). Level threshold (`debug<info<warn<error`, default info;
+  `setLevel`/`setFile`; CLI `--debug`/`--log-level`/`--log-file`, `RETROEMU_LOG`
+  env), ISO+level line format, 1 MB → `.1` rotation, `lastError` for the crash
+  path. `capture()` redirects `console.*` AND raw `process.stderr` writes to the
+  file while rendering, so diagnostics (SaveManager "SRAM loaded…", core chatter)
+  never corrupt the frame (raw stderr kept unconditionally). Released on exit;
+  fatal handlers log + print the log path. VideoOutput takes the logger and routes
+  SDL-fallback/worker errors to it; in-game errors also flash `showToast()` in the
+  status line.
 
 ## Gotchas / hard-won lessons
 
@@ -122,20 +133,17 @@ protocol with adaptive fallback (fixes key-hold/run); inline mode; size cap
 controls labels below (F2 toggle); per-system controller remap; ROM browser + Tab
 config; pause menu (resume/save/load/reset/controls/setup/switch/quit); channel
 switcher (`[`/`]`, gamepad) with VCR channel overlay + **TV static transition**
-(labels kept, ~1200ms min); onboarding wizard; CRT shader (F3 / config / setup /
-`--crt`); macOS background-app (no Dock/focus steal); file logger (no on-screen
-diagnostic leaks); `requestClear` wipes leftover menu text on game start/resume.
+(labels kept, ~300ms min); onboarding wizard; CRT shader (F3 / config / setup /
+`--crt`); macOS background-app (no Dock/focus steal); **console-grouped main
+menu** (`mainMenu`→`systemGames`, Browse-folders fallback, rescan after setup);
+**error logging** (levels + `--debug`/`--log-level`/`--log-file`/`RETROEMU_LOG`,
+rotation, startup context, worker-error capture, on-screen `showToast`);
+`requestClear` wipes leftover menu text on game start/resume.
 
 ## Future work (see plan files)
 
-- `PLAN-mainmenu-and-logging.md`:
-  - **Console-grouped main menu** — replace filesystem browser with a top level
-    listing consoles (from `Library.systems()`) + a Settings entry; pick a console
-    → its games. NOT yet implemented.
-  - **Error logging** — Logger core is DONE (capture/redirect); TODO: `--debug`/
-    `--log-level`/`--log-file` flags, level thresholds, on-screen error toast.
-- `PLAN-menu-features.md` — the (implemented) menu/controls/onboarding/channels
-  design, kept for reference.
+- Both plan files (`PLAN-menu-features.md`, `PLAN-mainmenu-and-logging.md`) are
+  now **implemented**; kept for reference/rationale.
 - Known rough edge: render the menu **inside the SDL window** so SDL-mode users
   don't have the split terminal/window UX.
 - CRT constants (`videoWorker.js` CRT_BOOST/MASK/SCAN) and static tuning
