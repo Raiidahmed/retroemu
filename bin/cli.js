@@ -15,7 +15,7 @@ import { SaveManager } from '../src/core/SaveManager.js';
 import { detectSystem, getSupportedExtensions } from '../src/core/SystemDetector.js';
 import { loadRom, isZipFile } from '../src/core/RomLoader.js';
 import { queryCellSize, probeTerminal } from '../src/video/termCaps.js';
-import { Menu } from '../src/ui/Menu.js';
+import { Menu, SYSTEM_BUTTONS } from '../src/ui/Menu.js';
 import { Settings } from '../src/config/Settings.js';
 import { Library } from '../src/core/Library.js';
 import { Logger } from '../src/util/Logger.js';
@@ -250,6 +250,9 @@ videoOutput.setShowControls(settings.get('showControls', true));
 // Current game state (recreated on Switch Game / channel switch)
 let host = null;
 let channelSwitching = false;
+// Dedicated "continue" state slot for auto-save/load (kept separate from the
+// manual F5/F7 quicksave slot 0 so channel switching never clobbers it).
+const CONTINUE_SLOT = 'auto';
 
 // Channel library: every ROM under the roms root, numbered, for next/prev jumps.
 // Rescanned after the setup wizard changes the ROMs folder (romsDir).
@@ -264,30 +267,67 @@ function refreshLibrary() {
 }
 
 // Pretty-print a physical key token for the on-screen legend
-const KEY_GLYPH = { up: '↑', down: '↓', left: '←', right: '→', return: 'Enter', shift: 'Shift', space: 'Space' };
+const KEY_GLYPH = { up: '↑', down: '↓', left: '←', right: '→', return: 'Enter', shift: 'Shift', space: 'Space', escape: 'ESC', esc: 'ESC' };
 function keyLabel(tok) {
   if (!tok) return '—';
   return KEY_GLYPH[tok] || (tok.length === 1 ? tok.toUpperCase() : tok);
 }
 
-// Build the controls legend (compact horizontal segments, shown below the
-// game) from a system's live keyboard bindings.
+// Gamepad labels use *positional* names (controller-agnostic), matching the
+// built-in W3C mapping. libretro b=South, a=East, y=West, x=North.
+const PAD_POS = {
+  b: 'South', a: 'East', y: 'West', x: 'North', l: 'L1', r: 'R1', l2: 'L2', r2: 'R2',
+  start: 'Start', select: 'Select', up: 'Up', down: 'Down', left: 'Left', right: 'Right',
+};
+const PAD_BY_INDEX = ['South', 'East', 'West', 'North', 'L1', 'R1', 'L2', 'R2', 'Select', 'Start', 'L3', 'R3', 'Up', 'Down', 'Left', 'Right'];
+// Resolve a gamepad token ('b<index>' from remap, or a libretro name from
+// hotkeys) to a readable positional label.
+function padTokenLabel(tok) {
+  if (!tok) return '—';
+  const m = /^b(\d+)$/.exec(String(tok));
+  if (m) return PAD_BY_INDEX[+m[1]] || `b${m[1]}`;
+  return PAD_POS[tok] || String(tok).toUpperCase();
+}
+// Effective gamepad label for a libretro button: the remapped token if any,
+// else the positional default.
+function padLabel(btn, gp) {
+  return gp && gp[btn] ? padTokenLabel(gp[btn]) : (PAD_POS[btn] || '—');
+}
+
+// Build the controls table (Action / Keyboard / Gamepad) shown below the game,
+// from the system's live bindings + hotkeys. Rows for buttons the console lacks
+// are omitted; columns are aligned so it reads as a table when centered.
 function refreshLegend(system) {
-  const kb = settings.bindingsFor(system || 'default', 'keyboard');
-  const dpad = [kb.up, kb.down, kb.left, kb.right].every((k) => ['up', 'down', 'left', 'right'].includes(k))
-    ? '↑↓←→' : [kb.up, kb.down, kb.left, kb.right].map(keyLabel).join('');
-  // Ordered by priority — the label row(s) below the game are capped at two
-  // lines, and wrapping drops from the end, so keep the essentials first.
-  const segments = [
-    `${dpad} Move`,
-    `${keyLabel(kb.b)}/${keyLabel(kb.a)} B/A`,
-    `${keyLabel(kb.y)}/${keyLabel(kb.x)} Y/X`,
-    `${keyLabel(kb.start)} Start`,
-    'ESC Menu',
-    `${keyLabel(kb.select)} Select`,
-    'F5/F7 State', '[ ] Channel', 'F1 Reset', 'F2 HUD', 'F3 CRT',
-  ];
-  videoOutput.setControlsLegend(segments);
+  const sys = system || 'default';
+  const kb = settings.bindingsFor(sys, 'keyboard');
+  const gp = settings.bindingsFor(sys, 'gamepad');
+  const hk = settings.get('hotkeys', {});
+  const btns = SYSTEM_BUTTONS[sys] || SYSTEM_BUTTONS.default;
+  const has = (b) => btns.includes(b);
+
+  const dpadKeys = ['up', 'down', 'left', 'right'].every((d) => kb[d] === d)
+    ? '↑↓←→' : ['up', 'down', 'left', 'right'].map((d) => keyLabel(kb[d])).join('');
+
+  const rows = [['Move', dpadKeys, 'D-Pad']];
+  if (has('b') && has('a')) rows.push(['B / A', `${keyLabel(kb.b)} / ${keyLabel(kb.a)}`, `${padLabel('b', gp)} / ${padLabel('a', gp)}`]);
+  if (has('y') && has('x')) rows.push(['Y / X', `${keyLabel(kb.y)} / ${keyLabel(kb.x)}`, `${padLabel('y', gp)} / ${padLabel('x', gp)}`]);
+  if (has('l') && has('r')) rows.push(['L / R', `${keyLabel(kb.l)} / ${keyLabel(kb.r)}`, `${padLabel('l', gp)} / ${padLabel('r', gp)}`]);
+  if (has('start') && has('select')) rows.push(['Start/Sel', `${keyLabel(kb.start)} / ${keyLabel(kb.select)}`, `${padLabel('start', gp)} / ${padLabel('select', gp)}`]);
+  else if (has('start')) rows.push(['Start', keyLabel(kb.start), padLabel('start', gp)]);
+  // Hotkeys (same for every console)
+  rows.push(['Channel', `${hk.channelDown || '['} / ${hk.channelUp || ']'}`, `${padTokenLabel(hk.channelDownPad || 'l2')} / ${padTokenLabel(hk.channelUpPad || 'r2')}`]);
+  rows.push(['Menu', keyLabel(hk.menu || 'esc'), '—']);
+  rows.push(['Save/Load', 'F5 / F7', '—']);
+  rows.push(['Reset', 'F1', '—']);
+  rows.push(['HUD / CRT', 'F2 / F3', '—']);
+
+  // Align into 3 columns with a header row.
+  const header = ['Action', 'Keyboard', 'Gamepad'];
+  const aw = Math.max(header[0].length, ...rows.map((r) => r[0].length));
+  const kw = Math.max(header[1].length, ...rows.map((r) => r[1].length));
+  const pw = Math.max(header[2].length, ...rows.map((r) => r[2].length));
+  const fmt = (r) => ` ${r[0].padEnd(aw)}  ${r[1].padEnd(kw)}  ${r[2].padEnd(pw)} `;
+  videoOutput.setControlsLegend([fmt(header), ...rows.map(fmt)]);
 }
 refreshLegend('default');
 
@@ -332,6 +372,10 @@ async function shutdown() {
   if (shuttingDown) return;
   shuttingDown = true;
 
+  // Save a continue-state on quit so a cold restart can offer "Resume".
+  if (host && settings.get('saveStates.autoSave', true)) {
+    try { await host.saveState(CONTINUE_SLOT); } catch { /* best effort */ }
+  }
   if (host) await host.shutdown();
 
   try {
@@ -416,9 +460,17 @@ process.on('emu:channel', async (delta) => {
     videoOutput.setTitle(`${next.title} · ${next.systemName}`);
     videoOutput.startStatic();
     const t0 = Date.now();
+    // Auto-save the outgoing game's continue-state before tearing it down.
+    if (settings.get('saveStates.autoSave', true)) {
+      try { await host.saveState(CONTINUE_SLOT); } catch (e) { logger.warn(`auto-save failed: ${e.message}`); }
+    }
     await host.shutdown(); // saves SRAM, frees the core
     host = null;
     await launchGame(next.romPath);
+    // Auto-load the incoming game's continue-state, if one exists.
+    if (settings.get('saveStates.autoLoad', true) && host.hasState(CONTINUE_SLOT)) {
+      try { await host.loadState(CONTINUE_SLOT); } catch (e) { logger.warn(`auto-load failed: ${e.message}`); }
+    }
     // Hold the static for a beat even if the load was fast — reads like a TV
     // tuning between channels rather than an instant cut.
     const CHANNEL_STATIC_MS = 300;
@@ -524,6 +576,10 @@ async function openConfigMenu() {
       const on = !settings.get('video.crt', false);
       settings.set('video.crt', on).save();
       videoOutput.setCrt(on);
+    } else if (choice === 'autosave') {
+      settings.set('saveStates.autoSave', !settings.get('saveStates.autoSave', true)).save();
+    } else if (choice === 'autoload') {
+      settings.set('saveStates.autoLoad', !settings.get('saveStates.autoLoad', true)).save();
     } else if (choice === 'setup') {
       await menu.onboard({ graphics: cli_graphics, sdlOk: process.platform === 'darwin' });
       videoOutput.setShowControls(settings.get('showControls', true));
@@ -555,6 +611,25 @@ async function pickGame() {
   }
 }
 
+// On a cold launch, if a continue-state exists for this ROM, ask whether to
+// resume it or restart from the beginning (needs a TTY for the menu).
+async function maybeResumePrompt() {
+  if (!host || !process.stdin.isTTY || shuttingDown) return;
+  if (!host.hasState(CONTINUE_SLOT)) return;
+  host.pause();
+  videoOutput.suspend();
+  try {
+    const choice = await menu.resumeStatePrompt(basename(romPath));
+    if (choice === 'resume') await host.loadState(CONTINUE_SLOT);
+  } catch (err) {
+    logger.warn(`resume prompt failed: ${err.message}`);
+  } finally {
+    videoOutput.requestClear();
+    videoOutput.resumeOutput();
+    host.resume();
+  }
+}
+
 // Start: launch the given ROM, or open the console main menu to pick one.
 try {
   if (!romPath) {
@@ -562,7 +637,10 @@ try {
     if (!picked) { await shutdown(); }
     else romPath = picked;
   }
-  if (romPath) await launchGame(romPath);
+  if (romPath) {
+    await launchGame(romPath);
+    await maybeResumePrompt();
+  }
 } catch (err) {
   logger.error('startup failed', err && err.stack ? err.stack : String(err));
   logger.release(); // restore console so the message is visible

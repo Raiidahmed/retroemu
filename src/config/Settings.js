@@ -37,6 +37,12 @@ export const DEFAULTS = {
     channelUpPad: 'r2',
     channelDownPad: 'l2',
   },
+  // Continue-state automation. Uses a dedicated slot (not the manual F5/F7 slot
+  // 0) so channel switching never clobbers your quicksaves.
+  saveStates: {
+    autoSave: true, // save a continue-state when switching away from a channel / quitting
+    autoLoad: true, // load it when switching back to that channel
+  },
   showControls: true,
 };
 

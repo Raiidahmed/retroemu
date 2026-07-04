@@ -25,6 +25,9 @@ const KITTY_DELETE_ALL = '\x1b_Ga=d,d=A\x1b\\';
 // glass frame; the bottom carries an extra control-panel row (power LED, dials,
 // speaker grille). x = columns per side, top/bottom = rows above/below the game.
 const BEZEL = { x: 2, top: 2, bottom: 3 };
+// Keep at least this many game rows when the controls table is tall, so a short
+// terminal shrinks the game rather than the table overflowing off-screen.
+const MIN_GAME_ROWS = 6;
 
 export class VideoOutput {
   constructor(options = {}) {
@@ -253,25 +256,22 @@ export class VideoOutput {
   // Controls, laid out as a compact horizontal row (or two) below the game,
   // wrapped to `width`. Segments come from setControlsLegend() (built from live
   // bindings) with a built-in fallback.
-  _labelLines(width) {
-    const segs = this.controlsLegend || [
-      '↑↓←→ Move', 'Z/X B/A', 'A/S Y/X', 'Enter Start', 'Shift Select',
-      'F1 Reset', 'F5/F7 State', '[ ] Channel', 'ESC Menu',
-    ];
-    const rows = [];
-    let cur = '';
-    for (const s of segs) {
-      const next = cur ? `${cur}   ${s}` : s;
-      if (next.length > width - 1 && cur) {
-        rows.push(cur);
-        cur = s;
-        if (rows.length >= 2) break; // cap at 2 label rows (matches reserved chrome)
-      } else {
-        cur = next;
-      }
-    }
-    if (cur && rows.length < 2) rows.push(cur);
-    return rows.slice(0, 2);
+  // How many controls-table rows we can show under the game. Capped so the game
+  // keeps at least MIN_GAME_ROWS on short terminals (table truncates from the
+  // bottom rather than pushing the game off-screen).
+  _labelRowCount() {
+    if (!(this.border && this.showControls) || !this.controlsLegend) return 0;
+    const avail = (process.stdout.rows || 24) - 1 - (BEZEL.top + BEZEL.bottom) - MIN_GAME_ROWS;
+    return Math.max(0, Math.min(this.controlsLegend.length, avail));
+  }
+
+  // The controls-table lines to draw (pre-formatted by the caller), truncated to
+  // the terminal width. Centering is applied when drawn (see _chromeSeq).
+  _labelLines() {
+    const n = this._labelRowCount();
+    if (!n) return [];
+    const w = process.stdout.columns || 80;
+    return this.controlsLegend.slice(0, n).map((l) => String(l).slice(0, w));
   }
 
   // CRT-TV bezel + the label rows, as an escape string. Draws a heavy "plastic
@@ -304,10 +304,17 @@ export class VideoOutput {
     s += `\x1b[${imgTop + rows + 1};${left}H${GRAY}┃${this._panelInterior(boxW - 2)}${GRAY}┃${RST}`;
     // Heavy casing base.
     s += `\x1b[${imgTop + rows + 2};${left}H${GRAY}┗${R('━', boxW - 2)}┛${RST}`;
-    // Control labels below the set.
-    labels.forEach((line, i) => {
-      s += `\x1b[${imgTop + rows + bb + i};${left}H${RST}\x1b[90m ${line}\x1b[K${RST}`;
-    });
+    // Control labels: a table block, centered under the screen.
+    if (labels.length) {
+      const tableW = Math.max(...labels.map((l) => l.length));
+      const cols = process.stdout.columns || 80;
+      const boxCenter = left + Math.floor(boxW / 2);
+      const tstart = Math.max(1, Math.min(boxCenter - Math.floor(tableW / 2), Math.max(1, cols - tableW + 1)));
+      labels.forEach((line, i) => {
+        const y = imgTop + rows + bb + i;
+        s += `\x1b[${y};1H\x1b[2K\x1b[${y};${tstart}H${RST}\x1b[90m${line}${RST}`;
+      });
+    }
     return s;
   }
 
@@ -539,7 +546,7 @@ export class VideoOutput {
       // Reserve space for chrome: 1 status row, plus (when bordered) the CRT
       // bezel (top+bottom rows) + up to 2 label rows and the side columns. The
       // game image is sized to what's left, then capped by maxCols/maxRows.
-      const chromeRows = this.border ? (BEZEL.top + BEZEL.bottom + 2) : 0;
+      const chromeRows = this.border ? (BEZEL.top + BEZEL.bottom + this._labelRowCount()) : 0;
       const chromeCols = this.border ? (2 * BEZEL.x) : 0;
       let termCols = (process.stdout.columns || 80) - chromeCols;
       let termRows = (process.stdout.rows || 24) - 1 - chromeRows;

@@ -1,4 +1,5 @@
 import fs from 'fs/promises';
+import { existsSync } from 'fs';
 import path from 'path';
 import { RETRO_MEMORY_SAVE_RAM } from '../constants/libretro.js';
 
@@ -101,6 +102,12 @@ export class SaveManager {
     } catch {
       // No state file exists
     }
+  }
+
+  // True if a save-state file exists for this ROM/slot (sync — used for the
+  // cold-start resume prompt and channel auto-load gating).
+  hasState(romPath, slot = 0) {
+    return existsSync(this._statePath(romPath, slot));
   }
 
   _sramPath(romPath) {

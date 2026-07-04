@@ -50,6 +50,7 @@ read it first, then the code.
   `romsDir`, `video.{mode,pixelMode,inline,sharp,maxSize,crt}`,
   `inputBindings.<system>.{keyboard,gamepad}` (fallback `default`),
   `hotkeys.{menu,channelUp,channelDown,channelUpPad,channelDownPad}`,
+  `saveStates.{autoSave,autoLoad}` (continue-state automation, default on),
   `showControls`.
 - `src/input/InputManager.js` — parses stdin (kitty keyboard protocol, queried
   with `CSI ?u`; only enabled if the terminal replies — never left on, which
@@ -64,8 +65,12 @@ read it first, then the code.
   ┏━┓┃┗┛ with a title nameplate, a light inner "glass" frame ╭─╮│╰╯ so the
   screen looks recessed, and a bottom control panel — power LED/dials/speaker
   grille; thickness set by the module-level `BEZEL={x,top,bottom}` const, which
-  `_writeFrame`/`_renderStatic`/the size-reservation math all read), **labels
-  below** (`_labelLines`, compact horizontal, priority-ordered), **TV static**
+  `_writeFrame`/`_renderStatic`/the size-reservation math all read), a **centered
+  controls table below** (`_labelLines`/`_labelRowCount`: pre-formatted
+  Action/Keyboard/Gamepad rows from `setControlsLegend`, centered under the box,
+  dynamic height capped so the game keeps ≥`MIN_GAME_ROWS`; built in cli's
+  `refreshLegend` from live bindings + hotkeys, gamepad labels positional),
+  **TV static**
   (`startStatic`/`stopStatic`/`_renderStatic`), `suspend()`/`resumeOutput()` (mute
   writes under a menu), `requestClear()` (wipe leftover menu text next frame),
   size cap (`maxCols/maxRows`, default 48x16), and the synchronized-update write
@@ -129,8 +134,12 @@ read it first, then the code.
 
 Done: pixel-image modes (kitty/sixel/iterm) + auto/SDL fallback; kitty keyboard
 protocol with adaptive fallback (fixes key-hold/run); inline mode; size cap
-(48x16 default, config/onboarding/`--max-size`, `auto`); CRT bezel + title;
-controls labels below (F2 toggle); per-system controller remap; ROM browser + Tab
+(48x16 default, config/onboarding/`--max-size`, `auto`); CRT-TV bezel + title;
+**centered controls table** below (Action/Keyboard/Gamepad, per-console, covers
+channel + hotkeys, gamepad positional labels; F2 toggle); **continue-state
+automation** (auto-save/load on channel switch + quit via a dedicated `auto`
+slot, two config toggles; cold-start Resume/Restart prompt); per-system
+controller remap; ROM browser + Tab
 config; pause menu (resume/save/load/reset/controls/setup/switch/quit); channel
 switcher (`[`/`]`, gamepad) with VCR channel overlay + **TV static transition**
 (labels kept, ~300ms min); onboarding wizard; CRT shader (F3 / config / setup /

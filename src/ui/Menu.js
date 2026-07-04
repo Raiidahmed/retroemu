@@ -6,7 +6,7 @@ import { getSupportedExtensions } from '../core/SystemDetector.js';
 const KITTY_DELETE_ALL = '\x1b_Ga=d,d=A\x1b\\';
 
 // libretro buttons offered for remapping, per system (falls back to `default`)
-const SYSTEM_BUTTONS = {
+export const SYSTEM_BUTTONS = {
   default: ['up', 'down', 'left', 'right', 'b', 'a', 'y', 'x', 'l', 'r', 'start', 'select'],
   nes: ['up', 'down', 'left', 'right', 'b', 'a', 'start', 'select'],
   gb: ['up', 'down', 'left', 'right', 'b', 'a', 'start', 'select'],
@@ -329,14 +329,29 @@ export class Menu {
 
   // Config menu reachable from the browser (Tab). Resolves an action string.
   async configMenu() {
-    const crtOn = this.settings && this.settings.get('video.crt', false);
+    const s = this.settings;
+    const crtOn = s && s.get('video.crt', false);
+    const autoSave = s && s.get('saveStates.autoSave', true);
+    const autoLoad = s && s.get('saveStates.autoLoad', true);
     return this._pick('Settings', [
       { value: 'controls', label: 'Controls (remap keys / gamepad)' },
       { value: 'display', label: 'Display size' },
       { value: 'crt', label: `CRT effect: ${crtOn ? 'On' : 'Off'}` },
+      { value: 'autosave', label: `Auto-save on channel switch/quit: ${autoSave ? 'On' : 'Off'}` },
+      { value: 'autoload', label: `Auto-load when switching back: ${autoLoad ? 'On' : 'Off'}` },
       { value: 'setup', label: 'Setup Wizard (ROMs folder, display)' },
       { value: 'back', label: 'Back to browser' },
     ]);
+  }
+
+  // Cold-start prompt when a continue-state exists. Resolves 'resume' | 'restart'
+  // (ESC defaults to resume — least surprising when a save is present).
+  async resumeStatePrompt(romName) {
+    const choice = await this._pick(`${String(romName).slice(0, 40)} — saved state found`, [
+      { value: 'resume', label: 'Resume where you left off' },
+      { value: 'restart', label: 'Restart from the beginning' },
+    ], { hint: 'Enter select' });
+    return choice || 'resume';
   }
 
   // Choose the game-window size cap. Persists video.maxSize and returns the

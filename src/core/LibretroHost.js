@@ -201,6 +201,10 @@ export class LibretroHost {
     }
   }
 
+  hasState(slot = 0) {
+    return this.saveManager ? this.saveManager.hasState(this.romPath, slot) : false;
+  }
+
   reset() {
     if (this.core) {
       this.core._retro_reset();
