@@ -98,6 +98,15 @@ read it first, then the code.
 - The menu is terminal-drawn even in SDL video mode; in SDL mode it appears in the
   terminal while the game is in the window (known rough edge — see plan for the
   in-window menu).
+- `detectGraphicsEnv` (termCaps.js) forces graphics **off inside tmux/screen**
+  (`$TMUX`/`TERM=screen*|tmux*`): the multiplexer leaks the outer terminal's env
+  (e.g. `KITTY_WINDOW_ID`) but doesn't pass image protocols through, so trusting
+  it corrupts the pane. Consistent fallback (SDL/char-art) instead — keeps
+  behavior identical across terminals bar the video protocol itself.
+- Core build scripts must be **cross-platform**: use
+  `nproc || sysctl -n hw.ncpu || 4` for job count (macOS has no `nproc`), and
+  `build-all-cores.sh` intentionally omits `set -e` so one bad core doesn't abort
+  the batch (it prints a pass/fail summary and exits non-zero if any failed).
 - `Date.now`/`Math.random` are fine here (normal Node); only forbidden in Workflow
   scripts.
 

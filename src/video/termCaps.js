@@ -7,10 +7,20 @@
 export function detectGraphicsEnv(env = process.env) {
   const term = (env.TERM || '').toLowerCase();
   const prog = (env.TERM_PROGRAM || '').toLowerCase();
+  // Terminal multiplexers (tmux/screen) don't reliably pass inline-image
+  // protocols through and can corrupt the pane if we try. Their env vars also
+  // leak the *outer* terminal's identity (e.g. KITTY_WINDOW_ID survives), which
+  // would make us falsely claim graphics support. Treat a multiplexed session
+  // as non-graphics so behavior stays consistent across terminals — it falls
+  // back to the SDL window or character art, both of which always work.
+  const multiplexed = !!env.TMUX || term.startsWith('screen') || term.startsWith('tmux');
+  if (multiplexed) {
+    return { kitty: false, iterm: false, sixel: false, any: false, multiplexed: true };
+  }
   const kitty = !!env.KITTY_WINDOW_ID || term.includes('kitty') ||
     term.includes('ghostty') || prog === 'ghostty';
   const iterm = prog === 'iterm.app' || prog === 'wezterm' || prog === 'mintty';
-  return { kitty, iterm, sixel: false, any: kitty || iterm };
+  return { kitty, iterm, sixel: false, any: kitty || iterm, multiplexed: false };
 }
 
 // Combined probe: env heuristics + a DA1 query for sixel + the cell-size query,
@@ -36,9 +46,10 @@ export function probeTerminal({ timeout = 200 } = {}) {
       process.stdin.removeListener('data', onData);
       process.stdin.setRawMode(wasRaw);
       process.stdin.pause();
-      // DA1 attributes: attribute "4" means sixel support
+      // DA1 attributes: attribute "4" means sixel support. Skip it under a
+      // multiplexer — DA1 reports the outer terminal, which we can't reach.
       const da1 = buf.match(/\x1b\[\?([0-9;]+)c/);
-      const sixel = da1 ? da1[1].split(';').includes('4') : false;
+      const sixel = env.multiplexed ? false : (da1 ? da1[1].split(';').includes('4') : false);
       const graphics = { ...env, sixel, any: env.kitty || env.iterm || sixel };
       resolve({ cellW, cellH, graphics });
     };

@@ -37,11 +37,13 @@ if [ ! -d "$BUILD_DIR/src" ]; then
   git clone --depth 1 "$CORE_REPO" "$BUILD_DIR/src"
 fi
 
-# Build the core with emscripten
-echo "Building $CORE_NAME..."
+# Build the core with emscripten. Job count must be portable: nproc is
+# Linux-only, so fall back to macOS's sysctl, then to a safe default.
+JOBS="$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)"
+echo "Building $CORE_NAME (-j$JOBS)..."
 cd "$BUILD_DIR/src"
 emmake make -f "$CORE_MAKEFILE" platform=emscripten clean 2>/dev/null || true
-emmake make -f "$CORE_MAKEFILE" platform=emscripten -j"$(nproc)"
+emmake make -f "$CORE_MAKEFILE" platform=emscripten -j"$JOBS"
 
 # Find the built output (.a or .bc file)
 CORE_LIB=$(find . -maxdepth 2 \( -name "*.a" -o -name "*_libretro_emscripten.bc" -o -name "*_libretro.bc" \) | head -1)

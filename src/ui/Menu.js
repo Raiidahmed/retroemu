@@ -390,6 +390,13 @@ export class Menu {
     ]);
 
     // 2. ROMs directory
+    await this._message('ROMs', [
+      'retroemu ships no games — point it at ROM files you own.',
+      'Systems are auto-detected by extension (.nes, .sfc, .gb,',
+      '.gba, .md, …); .zip archives are extracted automatically.',
+      '',
+      'Next: pick the folder to scan (subfolders are fine).',
+    ]);
     let romsDir = this.settings.get('romsDir', join(homedir(), 'roms'));
     while (true) {
       const choice = await this._pick(`ROMs folder — ${romsDir}`, [
@@ -411,12 +418,25 @@ export class Menu {
       : g.sixel ? 'Sixel' : 'no inline-image protocol';
     const rec = g.any ? 'auto (real images in this terminal)'
       : (caps.sdlOk ? 'auto (opens an SDL window)' : 'auto (character art)');
-    await this._message('Display', [
+    const displayLines = [
       `Detected: ${detected}.`,
       `Recommended video mode: ${rec}.`,
       '',
-      'Press Enter to choose.',
-    ]);
+    ];
+    if (g.any) {
+      displayLines.push('This terminal can draw real game images. Nice.', '');
+    } else {
+      // Cold-start guidance: how to get the best picture from here.
+      displayLines.push(
+        'For sharp, real-image video, run retroemu from a',
+        'graphics-capable terminal — Ghostty, kitty, WezTerm, or iTerm2.',
+        caps.sdlOk
+          ? 'Without one, macOS opens a native game window (SDL) — that works too.'
+          : 'Without one, games render as truecolor character art.',
+        '');
+    }
+    displayLines.push('Press Enter to choose your video mode.');
+    await this._message('Display', displayLines);
     const mode = await this._pick('Video mode', [
       { value: 'auto', label: 'Auto (recommended)' },
       { value: 'terminal', label: 'Terminal (image or character art)' },
@@ -454,6 +474,9 @@ export class Menu {
     await this._message('All set!', [
       `ROMs: ${romsDir}`,
       `Video: ${this.settings.get('video.mode')}${this.settings.get('video.inline') ? ' · inline' : ''}`,
+      '',
+      'Press ESC in-game for the pause menu; if anything goes wrong,',
+      'logs are at ~/.config/retroemu/logs/retroemu.log.',
       '',
       'Press Enter to continue. Re-run anytime from the menu → Setup.',
     ]);
