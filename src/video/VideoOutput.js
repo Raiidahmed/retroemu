@@ -20,6 +20,12 @@ const __dirname = dirname(__filename);
 
 const KITTY_DELETE_ALL = '\x1b_Ga=d,d=A\x1b\\';
 
+// CRT-TV bezel thickness in terminal cells (when the border is on). The screen
+// sits inside a heavy "plastic casing" (top/bottom/sides) with a light inner
+// glass frame; the bottom carries an extra control-panel row (power LED, dials,
+// speaker grille). x = columns per side, top/bottom = rows above/below the game.
+const BEZEL = { x: 2, top: 2, bottom: 3 };
+
 export class VideoOutput {
   constructor(options = {}) {
     this.worker = null;
@@ -164,11 +170,13 @@ export class VideoOutput {
 
   _writeFrame(msg) {
     const totalRows = process.stdout.rows || 24;
-    const b = this.border ? 1 : 0;
+    const bx = this.border ? BEZEL.x : 0;              // side columns
+    const bt = this.border ? BEZEL.top : 0;           // rows above the game
+    const bb = this.border ? BEZEL.bottom : 0;        // rows below the game
     const cols = this.termCols, rows = this.termRows; // game image cell size
-    const boxW = cols + 2 * b;                         // width incl. border
+    const boxW = cols + 2 * bx;                        // width incl. bezel
     const labels = this.border && this.showControls ? this._labelLines(boxW) : [];
-    const blockH = rows + 2 * b + labels.length;       // game + border + labels
+    const blockH = rows + bt + bb + labels.length;    // game + bezel + labels
 
     // Vertical placement. Inline anchors the block just above the status line
     // at the bottom of the viewport; fullscreen draws from the top.
@@ -181,8 +189,8 @@ export class VideoOutput {
       boxTop = Math.max(1, totalRows - blockH);
     }
     const left = 1;
-    const imgTop = boxTop + b;
-    const imgLeft = left + b;
+    const imgTop = boxTop + bt;
+    const imgLeft = left + bx;
 
     // After a resize, erase from the highest row the block has occupied down.
     let clearSeq = '';
@@ -257,22 +265,65 @@ export class VideoOutput {
     return rows.slice(0, 2);
   }
 
-  // Border bezel (title + rails) and the label rows, as an escape string.
+  // CRT-TV bezel + the label rows, as an escape string. Draws a heavy "plastic
+  // casing" (┏━┓ ┃ ┗━┛) with a title nameplate on top, a light inner "glass"
+  // frame (╭─╮ │ ╰─╯) so the screen looks recessed, and a control panel along
+  // the bottom (power LED, tuning dials, speaker grille).
   _chromeSeq(boxTop, left, cols, rows, boxW, labels) {
     if (!this.border) return '';
-    const imgTop = boxTop + 1;
-    const title = ` ${this.title} `.slice(0, Math.max(0, boxW - 4));
-    const topFill = Math.max(0, boxW - 2 - 1 - title.length);
-    let s = `\x1b[${boxTop};${left}H\x1b[90m╭─\x1b[36m${title}\x1b[90m${'─'.repeat(topFill)}╮\x1b[0m`;
+    const { top: bt, bottom: bb } = BEZEL;
+    const GRAY = '\x1b[38;5;244m';   // plastic casing
+    const DARK = '\x1b[38;5;238m';   // inner glass frame (dimmer)
+    const RST = '\x1b[0m';
+    const imgTop = boxTop + bt;
+    const R = (ch, n) => ch.repeat(Math.max(0, n));
+
+    // Row 0: heavy casing top with a title nameplate (┏━━┫ Title ┣━━┓).
+    const title = ` ${this.title} `.slice(0, Math.max(0, boxW - 6));
+    const trail = Math.max(0, boxW - 6 - title.length);
+    let s = `\x1b[${boxTop};${left}H${GRAY}┏━━┫\x1b[1;36m${title}${RST}${GRAY}┣${R('━', trail)}┓${RST}`;
+    // Row 1: light inner glass frame — top edge.
+    s += `\x1b[${boxTop + 1};${left}H${GRAY}┃${DARK}╭${R('─', boxW - 4)}╮${GRAY}┃${RST}`;
+    // Game rows: heavy outer wall + light inner rail on each side.
     for (let r = 0; r < rows; r++) {
-      s += `\x1b[${imgTop + r};${left}H\x1b[90m│\x1b[0m`;
-      s += `\x1b[${imgTop + r};${left + boxW - 1}H\x1b[90m│\x1b[0m`;
+      s += `\x1b[${imgTop + r};${left}H${GRAY}┃${DARK}│${RST}`;
+      s += `\x1b[${imgTop + r};${left + boxW - 2}H${DARK}│${GRAY}┃${RST}`;
     }
-    s += `\x1b[${imgTop + rows};${left}H\x1b[90m╰${'─'.repeat(boxW - 2)}╯\x1b[0m`;
+    // Light inner glass frame — bottom edge.
+    s += `\x1b[${imgTop + rows};${left}H${GRAY}┃${DARK}╰${R('─', boxW - 4)}╯${GRAY}┃${RST}`;
+    // Control panel: power LED + dials + speaker grille.
+    s += `\x1b[${imgTop + rows + 1};${left}H${GRAY}┃${this._panelInterior(boxW - 2)}${GRAY}┃${RST}`;
+    // Heavy casing base.
+    s += `\x1b[${imgTop + rows + 2};${left}H${GRAY}┗${R('━', boxW - 2)}┛${RST}`;
+    // Control labels below the set.
     labels.forEach((line, i) => {
-      s += `\x1b[${imgTop + rows + 1 + i};${left}H\x1b[0m\x1b[90m${line}\x1b[K\x1b[0m`;
+      s += `\x1b[${imgTop + rows + bb + i};${left}H${RST}\x1b[90m ${line}\x1b[K${RST}`;
     });
     return s;
+  }
+
+  // Interior of the control-panel row, exactly `W` visible cells wide. Kept
+  // width-exact (SGR codes are zero-width) so the casing wall lands correctly.
+  _panelInterior(W) {
+    if (W < 4) return ' '.repeat(Math.max(0, W));
+    const seg = [];
+    let vis = 0;
+    const add = (text, color) => { seg.push(color ? `${color}${text}` : text); vis += text.length; };
+    if (W >= 20) {
+      add(' ');
+      add('◉', '\x1b[1;31m');               // power LED (red standby glow)
+      add(' PWR', '\x1b[38;5;244m');
+      add('   ◌ ◌ ◌', '\x1b[38;5;244m');    // tuning / volume dials
+      add(' ');
+      add('▬'.repeat(Math.max(0, W - vis - 2)), '\x1b[38;5;240m'); // speaker grille
+    } else {
+      add(' ');
+      add('◉', '\x1b[1;31m');
+      add(' ');
+      add('▬'.repeat(Math.max(0, W - vis - 1)), '\x1b[38;5;240m');
+    }
+    if (vis < W) add(' '.repeat(W - vis));  // right pad to the wall
+    return seg.join('') + '\x1b[0m';
   }
 
   // Animated TV static, shown while a channel switch loads the next game. The
@@ -294,15 +345,17 @@ export class VideoOutput {
 
   _renderStatic() {
     const totalRows = process.stdout.rows || 24;
-    const b = this.border ? 1 : 0;
+    const bx = this.border ? BEZEL.x : 0;
+    const bt = this.border ? BEZEL.top : 0;
+    const bb = this.border ? BEZEL.bottom : 0;
     const cols = this.termCols || 40, rows = this.termRows || 16;
-    const boxW = cols + 2 * b;
+    const boxW = cols + 2 * bx;
     // Keep the same bezel + control labels the game shows (only the game area
     // becomes static), so nothing shifts or disappears during the switch.
     const labels = (this.border && this.showControls) ? this._labelLines(boxW) : [];
-    const blockH = rows + 2 * b + labels.length;
+    const blockH = rows + bt + bb + labels.length;
     const boxTop = this.inline ? Math.max(1, totalRows - blockH) : 1;
-    const left = 1, imgTop = boxTop + b, imgLeft = left + b;
+    const left = 1, imgTop = boxTop + bt, imgLeft = left + bx;
     const shades = ' ░▒▓█▓▒'; // weighted toward mid-gray noise
 
     let out = `\x1b[?2026h${KITTY_DELETE_ALL}`;
@@ -460,11 +513,11 @@ export class VideoOutput {
 
     // Terminal rendering (with frame skip)
     if (useTerminal && !skipTerminalFrame && !terminalBusy) {
-      // Reserve space for chrome: 1 status row, plus (when bordered) 2 border
-      // rows + up to 2 label rows and 2 border columns. The game image is
-      // sized to what's left, then capped by maxCols/maxRows.
-      const chromeRows = this.border ? 4 : 0;
-      const chromeCols = this.border ? 2 : 0;
+      // Reserve space for chrome: 1 status row, plus (when bordered) the CRT
+      // bezel (top+bottom rows) + up to 2 label rows and the side columns. The
+      // game image is sized to what's left, then capped by maxCols/maxRows.
+      const chromeRows = this.border ? (BEZEL.top + BEZEL.bottom + 2) : 0;
+      const chromeCols = this.border ? (2 * BEZEL.x) : 0;
       let termCols = (process.stdout.columns || 80) - chromeCols;
       let termRows = (process.stdout.rows || 24) - 1 - chromeRows;
       if (this.maxCols > 0) termCols = Math.min(termCols, this.maxCols);

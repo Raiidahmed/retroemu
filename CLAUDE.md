@@ -59,7 +59,11 @@ read it first, then the code.
   a menu is open. `restoreKeyboard()` is idempotent teardown (pops kitty flags).
 - `src/video/VideoOutput.js` — main-thread frame path. Converts framebuffer→RGBA,
   applies channel-number overlay, posts to worker (terminal) and/or SDL. Owns the
-  **CRT bezel** (`_chromeSeq`: rounded border + title + side rails), **labels
+  **CRT-TV bezel** (`_chromeSeq` + `_panelInterior`: heavy "plastic casing"
+  ┏━┓┃┗┛ with a title nameplate, a light inner "glass" frame ╭─╮│╰╯ so the
+  screen looks recessed, and a bottom control panel — power LED/dials/speaker
+  grille; thickness set by the module-level `BEZEL={x,top,bottom}` const, which
+  `_writeFrame`/`_renderStatic`/the size-reservation math all read), **labels
   below** (`_labelLines`, compact horizontal, priority-ordered), **TV static**
   (`startStatic`/`stopStatic`/`_renderStatic`), `suspend()`/`resumeOutput()` (mute
   writes under a menu), `requestClear()` (wipe leftover menu text next frame),
