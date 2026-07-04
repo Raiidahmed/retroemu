@@ -156,6 +156,17 @@ export class LibretroHost {
     this.running = false;
   }
 
+  pause() {
+    this.running = false;
+  }
+
+  resume() {
+    if (this.core && !this.running) {
+      this.running = true;
+      this._runLoop();
+    }
+  }
+
   async shutdown() {
     this.stop();
 

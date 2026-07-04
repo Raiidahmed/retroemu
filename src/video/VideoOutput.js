@@ -7,6 +7,7 @@ import {
   RETRO_PIXEL_FORMAT_RGB565,
 } from '../constants/libretro.js';
 import { SDLRenderer } from './SDLRenderer.js';
+import { FontOverlay } from '../ui/Overlay.js';
 
 // Pre-computed lookup tables for RGB565 → RGB8 conversion
 const RGB5_TO_8 = new Uint8Array(32);
@@ -17,16 +18,46 @@ for (let i = 0; i < 64; i++) RGB6_TO_8[i] = (i * 255 / 63 + 0.5) | 0;
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 
+const KITTY_DELETE_ALL = '\x1b_Ga=d,d=A\x1b\\';
+
 export class VideoOutput {
   constructor(options = {}) {
     this.worker = null;
     this.workerReady = false;
     this.frameCount = 0;
     this.renderEveryN = 2; // Render every Nth frame to terminal
+    this.frameSkipExplicit = false; // true when set via --frame-skip
+    this.baseRenderEveryN = 2; // governor floor (per-mode default)
+    this.govFrames = 0; // core frames since last governor adjustment
+    this.govMisses = 0; // due frames dropped because worker/stdout was busy
     this.rgbaBuffer = null;
     this.pendingFrame = false;
+    this.stdoutBusy = false; // stdout buffer full — skip frames until drain
     this.displayAspectRatio = 4 / 3; // Default to 4:3, can be set by core
     this.contrast = 1.0; // 1.0 = no change, >1 = more contrast
+
+    // Pixel-image output (kitty/sixel/iterm graphics protocols)
+    this.requestedPixelMode = options.pixelMode || 'auto';
+    this.resolvedPixelMode = 'symbols'; // set by worker after terminal detection
+    this.cellW = options.cellW || 0; // terminal cell size in px (0 = unknown)
+    this.cellH = options.cellH || 0;
+    this.sharp = !!options.sharp; // integer-factor square-pixel scaling
+    this.maxCols = options.maxCols || 0; // cap game area in cells (0 = no cap)
+    this.maxRows = options.maxRows || 0;
+    this.inline = !!options.inline; // normal buffer, game anchored at bottom
+    this.inlineReserved = false; // bottom rows scrolled into place yet?
+    this.showControls = options.showControls !== false; // controls legend on?
+    this.controlsLegend = null; // lines from live bindings (null = built-in)
+    this.fontOverlay = new FontOverlay(); // VCR-font blitter (image modes)
+    this.channelOverlay = null; // { text, ttl } transient channel indicator
+    this.suspended = false; // pause output while a menu is drawn over the screen
+    this.border = options.border !== false; // draw a CRT bezel around the game
+    this.title = 'retroemu'; // shown in the top border
+    this.crt = !!options.crt; // CRT shader (scanlines/mask) in pixel modes
+    this.needsClear = false; // terminal resized — erase stale output first
+    this.prevGameTop = 0;
+    this._onResize = null;
+    this.lastPayloadBytes = 0;
 
     // Video output mode: 'terminal' | 'sdl' | 'both'
     this.mode = options.video || 'terminal';
@@ -49,20 +80,28 @@ export class VideoOutput {
   }
 
   async init() {
-    // Initialize terminal worker if needed
-    if (this.mode === 'terminal' || this.mode === 'both') {
-      await this._initTerminalWorker();
+    // Initialize SDL window EARLY if SDL mode is enabled. This MUST happen
+    // before gamepad-node accesses sdl.controller, or window events break.
+    // If the window can't be created (no display, e.g. over SSH), fall back to
+    // terminal rendering instead of crashing.
+    if (this.mode === 'sdl' || this.mode === 'both') {
+      try {
+        this.sdlRenderer = new SDLRenderer({ title: 'retroemu', scale: this.sdlScale });
+        this.sdlRenderer.init(256, 224); // adapts to real size on first frame
+      } catch (err) {
+        console.error(`SDL window unavailable (${err.message}); using terminal output.`);
+        this.sdlRenderer = null;
+        this.mode = 'terminal';
+      }
     }
 
-    // Initialize SDL window EARLY if SDL mode is enabled
-    // This MUST happen before gamepad-node accesses sdl.controller, or window events break
-    if (this.mode === 'sdl' || this.mode === 'both') {
-      // Use common retro console dimensions as initial size (will adapt on first frame)
-      this.sdlRenderer = new SDLRenderer({
-        title: 'retroemu',
-        scale: this.sdlScale,
-      });
-      this.sdlRenderer.init(256, 224);
+    // Initialize terminal worker if needed (or after SDL fallback)
+    if (this.mode === 'terminal' || this.mode === 'both') {
+      await this._initTerminalWorker();
+      this._onResize = () => {
+        this.needsClear = true;
+      };
+      process.stdout.on('resize', this._onResize);
     }
   }
 
@@ -72,10 +111,28 @@ export class VideoOutput {
 
       this.worker.on('message', (msg) => {
         if (msg.type === 'ready') {
+          this.worker.postMessage({
+            type: 'configure',
+            pixelMode: this.requestedPixelMode,
+            envSnapshot: { ...process.env },
+            cellW: this.cellW,
+            cellH: this.cellH,
+          });
+        } else if (msg.type === 'configured') {
+          this.resolvedPixelMode = msg.pixelMode;
+          // Kitty handles full-rate updates well; other modes keep the
+          // conservative default. --frame-skip always wins.
+          if (!this.frameSkipExplicit && msg.pixelMode === 'kitty') {
+            this.renderEveryN = 1;
+          }
+          this.baseRenderEveryN = this.renderEveryN;
           this.workerReady = true;
           resolve();
         } else if (msg.type === 'frame') {
           this.pendingFrame = false;
+          // While a menu is up we suspend output so an in-flight frame can't
+          // clobber it (host is paused, but the worker may have one queued).
+          if (this.suspended) return;
 
           // Calculate display FPS
           const now = performance.now();
@@ -85,11 +142,7 @@ export class VideoOutput {
           }
           this.lastFrameTime = now;
 
-          // Render frame, then status line below
-          const termRows = process.stdout.rows || 24;
-          const fps = this.displayFps > 0 ? this.displayFps.toFixed(0) : '--';
-          const statusLine = `\x1b[${termRows};1H\x1b[0m\x1b[36m ${this.nativeWidth}x${this.nativeHeight} -> ${this.termCols}x${this.termRows} | ${fps}fps | ${this.symbols} ${this.colors}${this.fgOnly ? ' fg' : ''}\x1b[K\x1b[0m`;
-          process.stdout.write(`\x1b[H${msg.ansi}${statusLine}`);
+          this._writeFrame(msg);
         } else if (msg.type === 'error') {
           if (!this.workerReady) {
             reject(new Error(msg.message));
@@ -109,8 +162,213 @@ export class VideoOutput {
     });
   }
 
+  _writeFrame(msg) {
+    const totalRows = process.stdout.rows || 24;
+    const b = this.border ? 1 : 0;
+    const cols = this.termCols, rows = this.termRows; // game image cell size
+    const boxW = cols + 2 * b;                         // width incl. border
+    const labels = this.border && this.showControls ? this._labelLines(boxW) : [];
+    const blockH = rows + 2 * b + labels.length;       // game + border + labels
+
+    // Vertical placement. Inline anchors the block just above the status line
+    // at the bottom of the viewport; fullscreen draws from the top.
+    let boxTop = 1;
+    if (this.inline) {
+      if (!this.inlineReserved) {
+        process.stdout.write('\n'.repeat(blockH + 1)); // room + status row
+        this.inlineReserved = true;
+      }
+      boxTop = Math.max(1, totalRows - blockH);
+    }
+    const left = 1;
+    const imgTop = boxTop + b;
+    const imgLeft = left + b;
+
+    // After a resize, erase from the highest row the block has occupied down.
+    let clearSeq = '';
+    if (this.needsClear) {
+      clearSeq = this.inline
+        ? `\x1b[${Math.min(this.prevGameTop || boxTop, boxTop)};1H\x1b[0J`
+        : '\x1b[2J';
+      this.needsClear = false;
+    }
+    this.prevGameTop = boxTop;
+
+    // Border box (top with title, side rails, bottom) + labels around the image.
+    const chrome = this._chromeSeq(boxTop, left, cols, rows, boxW, labels);
+
+    const fps = this.displayFps > 0 ? this.displayFps.toFixed(0) : '--';
+    const isPixel = this.resolvedPixelMode !== 'symbols';
+    let detail = isPixel
+      ? `${this.resolvedPixelMode} ${(this.lastPayloadBytes / 1024).toFixed(0)}KB`
+      : `${this.symbols} ${this.colors}${this.fgOnly ? ' fg' : ''}`;
+    if (this.channelOverlay && !this._realPixels()) {
+      detail = `${this.channelOverlay.text} · ${detail}`;
+    }
+    const statusLine = `\x1b[${totalRows};1H\x1b[0m\x1b[36m ${this.nativeWidth}x${this.nativeHeight} -> ${cols}x${rows} | ${fps}fps | ${detail}\x1b[K\x1b[0m`;
+
+    // Synchronized update (?2026) makes the erase+redraw atomic. Kitty images
+    // must be deleted each frame or the terminal accumulates them.
+    let out;
+    if (msg.payload) {
+      this.lastPayloadBytes = msg.payload.byteLength;
+      const del = this.resolvedPixelMode === 'kitty' ? KITTY_DELETE_ALL : '';
+      out = Buffer.concat([
+        Buffer.from(`\x1b[?2026h${clearSeq}${chrome}${del}\x1b[${imgTop};${imgLeft}H`),
+        Buffer.from(msg.payload),
+        Buffer.from(`${statusLine}\x1b[?2026l`),
+      ]);
+    } else {
+      // Character-art: reposition each row so it sits inside the border
+      const inset = msg.ansi.split('\n')
+        .map((row, i) => `\x1b[${imgTop + i};${imgLeft}H${row}`).join('');
+      out = `\x1b[?2026h${clearSeq}${chrome}${inset}${statusLine}\x1b[?2026l`;
+    }
+
+    if (!process.stdout.write(out)) {
+      this.stdoutBusy = true;
+      process.stdout.once('drain', () => {
+        this.stdoutBusy = false;
+      });
+    }
+  }
+
+  // Controls, laid out as a compact horizontal row (or two) below the game,
+  // wrapped to `width`. Segments come from setControlsLegend() (built from live
+  // bindings) with a built-in fallback.
+  _labelLines(width) {
+    const segs = this.controlsLegend || [
+      '↑↓←→ Move', 'Z/X B/A', 'A/S Y/X', 'Enter Start', 'Shift Select',
+      'F1 Reset', 'F5/F7 State', '[ ] Channel', 'ESC Menu',
+    ];
+    const rows = [];
+    let cur = '';
+    for (const s of segs) {
+      const next = cur ? `${cur}   ${s}` : s;
+      if (next.length > width - 1 && cur) {
+        rows.push(cur);
+        cur = s;
+        if (rows.length >= 2) break; // cap at 2 label rows (matches reserved chrome)
+      } else {
+        cur = next;
+      }
+    }
+    if (cur && rows.length < 2) rows.push(cur);
+    return rows.slice(0, 2);
+  }
+
+  // Border bezel (title + rails) and the label rows, as an escape string.
+  _chromeSeq(boxTop, left, cols, rows, boxW, labels) {
+    if (!this.border) return '';
+    const imgTop = boxTop + 1;
+    const title = ` ${this.title} `.slice(0, Math.max(0, boxW - 4));
+    const topFill = Math.max(0, boxW - 2 - 1 - title.length);
+    let s = `\x1b[${boxTop};${left}H\x1b[90m╭─\x1b[36m${title}\x1b[90m${'─'.repeat(topFill)}╮\x1b[0m`;
+    for (let r = 0; r < rows; r++) {
+      s += `\x1b[${imgTop + r};${left}H\x1b[90m│\x1b[0m`;
+      s += `\x1b[${imgTop + r};${left + boxW - 1}H\x1b[90m│\x1b[0m`;
+    }
+    s += `\x1b[${imgTop + rows};${left}H\x1b[90m╰${'─'.repeat(boxW - 2)}╯\x1b[0m`;
+    labels.forEach((line, i) => {
+      s += `\x1b[${imgTop + rows + 1 + i};${left}H\x1b[0m\x1b[90m${line}\x1b[K\x1b[0m`;
+    });
+    return s;
+  }
+
+  // Animated TV static, shown while a channel switch loads the next game. The
+  // bezel stays (with the incoming game's title); the control labels are blanked
+  // during the transition so nothing flashes. Call stopStatic() when done.
+  startStatic() {
+    if (!(this.mode === 'terminal' || this.mode === 'both')) return;
+    if (this._staticTimer) return;
+    this._renderStatic();
+    this._staticTimer = setInterval(() => this._renderStatic(), 60);
+  }
+
+  stopStatic() {
+    if (this._staticTimer) {
+      clearInterval(this._staticTimer);
+      this._staticTimer = null;
+    }
+  }
+
+  _renderStatic() {
+    const totalRows = process.stdout.rows || 24;
+    const b = this.border ? 1 : 0;
+    const cols = this.termCols || 40, rows = this.termRows || 16;
+    const boxW = cols + 2 * b;
+    // Keep the same bezel + control labels the game shows (only the game area
+    // becomes static), so nothing shifts or disappears during the switch.
+    const labels = (this.border && this.showControls) ? this._labelLines(boxW) : [];
+    const blockH = rows + 2 * b + labels.length;
+    const boxTop = this.inline ? Math.max(1, totalRows - blockH) : 1;
+    const left = 1, imgTop = boxTop + b, imgLeft = left + b;
+    const shades = ' ░▒▓█▓▒'; // weighted toward mid-gray noise
+
+    let out = `\x1b[?2026h${KITTY_DELETE_ALL}`;
+    out += this._chromeSeq(boxTop, left, cols, rows, boxW, labels);
+    for (let r = 0; r < rows; r++) {
+      let line = `\x1b[${imgTop + r};${imgLeft}H`;
+      for (let c = 0; c < cols; c++) {
+        const v = 50 + (Math.random() * 205 | 0); // gray 50–255
+        line += `\x1b[38;2;${v};${v};${v}m${shades[(Math.random() * shades.length) | 0]}`;
+      }
+      out += line;
+    }
+    out += '\x1b[0m\x1b[?2026l';
+    try { process.stdout.write(out); } catch { /* stdout may be closing */ }
+  }
+
+  setControlsLegend(segments) {
+    this.controlsLegend = segments && segments.length ? segments : null;
+  }
+
+  setTitle(name) {
+    this.title = name || 'retroemu';
+  }
+
+  setBorder(on) {
+    this.border = !!on;
+  }
+
+  setCrt(on) {
+    this.crt = !!on;
+  }
+
+  setMaxSize(cols, rows) {
+    this.maxCols = cols || 0;
+    this.maxRows = rows || 0;
+    this.needsClear = true; // relayout next frame
+  }
+
+  // True when the active output shows real pixels (SDL window, or terminal
+  // pixel-image mode) rather than character art.
+  _realPixels() {
+    if (this.mode === 'sdl' || this.mode === 'both') return true;
+    return this.resolvedPixelMode !== 'symbols';
+  }
+
+  // Show a transient channel indicator for ~ttlFrames frames.
+  showChannel(number, systemName, ttlFrames = 90) {
+    const text = `CH ${String(number).padStart(2, '0')}`;
+    this.channelOverlay = { text, ttl: ttlFrames };
+  }
+
+  // Suspend/resume terminal output (used while a menu is drawn over the game).
+  suspend() { this.suspended = true; }
+  resumeOutput() { this.suspended = false; }
+
+  // Ask the next frame to wipe the screen first — used after a menu/browser or
+  // when a game starts, so leftover menu text doesn't linger around the frame.
+  requestClear() { this.needsClear = true; }
+
+  setShowControls(on) {
+    this.showControls = !!on;
+  }
+
   setFrameSkip(n) {
     this.renderEveryN = Math.max(1, n | 0);
+    this.frameSkipExplicit = true;
   }
 
   setAspectRatio(ratio) {
@@ -149,13 +407,46 @@ export class VideoOutput {
 
     // Skip frame check for terminal rendering
     const skipTerminalFrame = useTerminal && (this.frameCount % this.renderEveryN !== 0);
-    const terminalBusy = useTerminal && (this.pendingFrame || !this.workerReady);
+    const terminalBusy = useTerminal && (this.pendingFrame || this.stdoutBusy || !this.workerReady);
+
+    // Frame governor: when the terminal can't keep up (worker or stdout still
+    // busy when a frame is due), back off the render rate instead of letting
+    // large stalls starve the emulation loop; recover when healthy again.
+    if (useTerminal && !this.frameSkipExplicit && this.resolvedPixelMode !== 'symbols') {
+      if (!skipTerminalFrame && terminalBusy && this.workerReady) this.govMisses++;
+      if (++this.govFrames >= 120) {
+        const dueFrames = this.govFrames / this.renderEveryN;
+        if (this.govMisses > dueFrames * 0.25 && this.renderEveryN < 6) {
+          this.renderEveryN++;
+        } else if (this.govMisses === 0 && this.renderEveryN > this.baseRenderEveryN) {
+          this.renderEveryN--;
+        }
+        this.govFrames = 0;
+        this.govMisses = 0;
+      }
+    }
 
     // If nothing to do this frame, return early
     if (!useSDL && (skipTerminalFrame || terminalBusy)) return;
 
     // Convert to RGBA on main thread
     const rgbaData = this._convertToRGBA(wasmModule, dataPtr, width, height, pitch, pixelFormat);
+
+    // Channel overlay: in real-pixel modes (SDL or terminal pixel-image) blit
+    // the VCR-font number straight into the framebuffer. In symbol mode we
+    // can't use the font, so _writeFrame shows a text indicator instead.
+    if (this.channelOverlay) {
+      this.channelOverlay.ttl--;
+      if (this.channelOverlay.ttl <= 0) this.channelOverlay = null;
+      else if (this._realPixels() && this.fontOverlay?.available()) {
+        const text = this.channelOverlay.text;
+        const scale = Math.max(1, Math.round(height / 180)); // ~1x at 224p
+        const w = this.fontOverlay.textWidth(text, scale);
+        this.fontOverlay.draw(rgbaData, width, height, text, {
+          x: width - w - 4, y: 4, scale,
+        });
+      }
+    }
 
     // SDL rendering (every frame for smoothness)
     if (useSDL && this.sdlRenderer) {
@@ -169,13 +460,22 @@ export class VideoOutput {
 
     // Terminal rendering (with frame skip)
     if (useTerminal && !skipTerminalFrame && !terminalBusy) {
-      const termCols = process.stdout.columns || 80;
-      const termRows = (process.stdout.rows || 24) - 1;
+      // Reserve space for chrome: 1 status row, plus (when bordered) 2 border
+      // rows + up to 2 label rows and 2 border columns. The game image is
+      // sized to what's left, then capped by maxCols/maxRows.
+      const chromeRows = this.border ? 4 : 0;
+      const chromeCols = this.border ? 2 : 0;
+      let termCols = (process.stdout.columns || 80) - chromeCols;
+      let termRows = (process.stdout.rows || 24) - 1 - chromeRows;
+      if (this.maxCols > 0) termCols = Math.min(termCols, this.maxCols);
+      if (this.maxRows > 0) termRows = Math.min(termRows, this.maxRows);
+      termCols = Math.max(1, termCols);
+      termRows = Math.max(1, termRows);
 
       // Calculate dimensions that preserve display aspect ratio (4:3 for most retro consoles)
-      // Terminal chars are ~2:1 (height:width), so multiply width by 2
+      // Terminal chars are ~2:1 (height:width) unless the real cell size is known
       const sourceAspect = this.displayAspectRatio;
-      const termCharAspect = 2.0;
+      const termCharAspect = this.cellW > 0 && this.cellH > 0 ? this.cellH / this.cellW : 2.0;
 
       let usedCols, usedRows;
       const rowsNeededForWidth = termCols / (sourceAspect * termCharAspect);
@@ -208,7 +508,10 @@ export class VideoOutput {
         symbols: this.symbols,
         colors: this.colors,
         fgOnly: this.fgOnly,
-        dither: this.dither
+        dither: this.dither,
+        aspect: this.displayAspectRatio,
+        sharp: this.sharp,
+        crt: this.crt
       }, [rgbaData.buffer]);
 
       this.rgbaBuffer = null; // Need new buffer since we transferred
@@ -296,6 +599,10 @@ export class VideoOutput {
   }
 
   destroy() {
+    if (this._onResize) {
+      process.stdout.removeListener('resize', this._onResize);
+      this._onResize = null;
+    }
     if (this.worker) {
       this.worker.terminate();
       this.worker = null;

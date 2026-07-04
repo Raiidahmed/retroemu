@@ -182,8 +182,31 @@ retroemu --symbols braille --colors 2 ~/roms/my_game.gb   # monochrome braille
 retroemu --symbols ascii --fg-only ~/roms/my_game.nes     # ASCII on black background
 ```
 
-## Rendering
+## Menu & Setup
 
+Run `retroemu` with **no ROM** to open the built-in browser: navigate with the
+arrow keys, Enter to open folders / launch, Backspace to go up, type to filter,
+ESC to quit. On first launch a short **setup wizard** walks through your ROMs
+folder, display mode, and controls (re-runnable any time from the in-game menu →
+Setup). Settings are saved to `~/.config/retroemu/settings.json`.
+
+Press **ESC in-game** for the pause menu: Resume, Save/Load State, Reset,
+Controls (remap keyboard/gamepad per system), Setup, Switch Game, Quit.
+
+The game is framed with a CRT-style bezel (game title in the top border) and the
+control hints sit below it. The window size is capped at **48×16** cells by
+default — change it (or set "auto" to fill the terminal) in the setup wizard or
+the config menu, or with `--max-size 64x22` / `--max-size auto`.
+
+An optional **CRT shader** (scanlines + phosphor mask, pixel modes only) can be
+toggled with **F3**, in the config menu, the setup wizard, or `--crt` / `--no-crt`.
+
+**Channels:** every ROM under your ROMs folder is numbered into a channel list.
+Press `]` / `[` (or the configured gamepad buttons) while playing to jump to the
+next / previous game — the channel number flashes on screen (VCR font in image
+modes, plain text in character-art mode).
+
+## Rendering
 The emulator uses [@monteslu/chafa-wasm](https://github.com/monteslu/chafa-wasm) (SIMD-optimized fork) to convert pixel data to ANSI sequences.
 
 ### Symbol Sets (`--symbols`)

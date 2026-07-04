@@ -17,3 +17,6 @@ Thumbs.db
 *.swo
 .vscode/
 .idea/
+
+# ROMs (never commit)
+roms/
